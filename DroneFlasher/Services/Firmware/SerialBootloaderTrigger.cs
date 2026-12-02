@@ -1,11 +1,17 @@
-﻿using System.Diagnostics;
-using System.IO.Ports;
+﻿using System.IO.Ports;
+using DroneFlasher.Infrastructure;
 
 namespace DroneFlasher.Services.Firmware;
 
+/// <summary>
+/// Reboots a Betaflight/INAV flight controller into the STM32 ROM DFU bootloader
+/// via the CLI ("#" to enter CLI, then "bl"). The byte sequence and timings are
+/// unchanged from the original, proven implementation.
+/// </summary>
 public static class SerialBootloaderTrigger
 {
-    public static async Task RebootToBootloaderAsync(string portName)
+    /// <returns>True if the command was sent. A failure is not fatal: the board may already be in DFU.</returns>
+    public static async Task<bool> RebootToBootloaderAsync(string portName, OperationReporter? log = null, CancellationToken ct = default)
     {
         try
         {
@@ -19,20 +25,27 @@ public static class SerialBootloaderTrigger
             };
 
             port.Open();
-            await Task.Delay(150);
+            await Task.Delay(150, ct);
 
             port.DiscardInBuffer();
             port.DiscardOutBuffer();
 
             port.Write("#");
-            await Task.Delay(150);
+            await Task.Delay(150, ct);
 
             port.Write("bl\r\n");
-            await Task.Delay(700);
+            await Task.Delay(700, ct);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[DFU] RebootToBootloaderAsync: {ex.Message}");
+            // The port usually vanishes mid-write because the FC already rebooted — that is fine.
+            log?.Debug($"Команда bl: {ex.Message}");
+            return false;
         }
     }
 }

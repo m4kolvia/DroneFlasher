@@ -1,4 +1,5 @@
-﻿using DroneFlasher.Helpers;
+using DroneFlasher.Helpers;
+using DroneFlasher.Services.Notifications;
 using DroneFlasher.ViewModels;
 using System.Windows;
 using System.Windows.Controls.Primitives;
@@ -8,13 +9,18 @@ namespace DroneFlasher.Views
 {
     public partial class MainWindow : Window
     {
-        public MainWindow(MainViewModel viewModel)
+        private readonly SoundNotificationService _sounds;
+
+        public MainWindow(MainViewModel viewModel, SoundNotificationService sounds)
         {
+            _sounds = sounds;
             InitializeComponent();
 
             DataContext = viewModel;
 
             ThemeManager.LoadSettings(this);
+
+            Loaded += async (_, _) => await viewModel.InitializeAsync();
         }
 
         private void TitleBar_MouseDown(object sender, MouseButtonEventArgs e)
@@ -51,7 +57,7 @@ namespace DroneFlasher.Views
             object sender,
             RoutedEventArgs e)
         {
-            var settingsWindow = new ThemeSettingsWindow(this);
+            var settingsWindow = new ThemeSettingsWindow(this, _sounds);
             settingsWindow.ShowDialog();
         }
 

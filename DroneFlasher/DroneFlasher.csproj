@@ -2,7 +2,8 @@
 
 	<PropertyGroup>
 		<OutputType>WinExe</OutputType>
-		<TargetFramework>net10.0-windows</TargetFramework>
+		<TargetFrameworks>net10.0-windows;net48</TargetFrameworks>
+		<LangVersion>latest</LangVersion>
 
 		<Nullable>enable</Nullable>
 		<ImplicitUsings>enable</ImplicitUsings>
@@ -15,10 +16,26 @@
 
 		<RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
 
+	</PropertyGroup>
+
+	<PropertyGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
 		<PublishSingleFile>true</PublishSingleFile>
 		<SelfContained>true</SelfContained>
 		<IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
 	</PropertyGroup>
+
+	<PropertyGroup Condition="'$(TargetFramework)' == 'net48' And '$(Configuration)' == 'Release'">
+		<DebugType>none</DebugType>
+	</PropertyGroup>
+
+	<!-- Lite build: .NET Framework 4.8 is built into Windows 10/11, all managed DLLs are embedded by Costura. -->
+	<ItemGroup Condition="'$(TargetFramework)' == 'net48'">
+		<PackageReference Include="PolySharp" Version="1.15.0" PrivateAssets="all" />
+		<PackageReference Include="Costura.Fody" Version="6.0.0" PrivateAssets="all" />
+		<PackageReference Include="System.Text.Json" Version="10.0.0" />
+		<Reference Include="System.Management" />
+		<Reference Include="System.Net.Http" />
+	</ItemGroup>
 
 	<ItemGroup>
 		<EmbeddedResource Include="Native\x64\libusb-1.0.dll">
@@ -30,6 +47,9 @@
 		<PackageReference Include="LibUsbDotNet" Version="3.0.224" />
 		<PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.12" />
 		<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.12" />
+	</ItemGroup>
+
+	<ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
 		<PackageReference Include="System.IO.Ports" Version="10.0.11" />
 		<PackageReference Include="System.Management" Version="10.0.11" />
 	</ItemGroup>
@@ -39,5 +59,12 @@
 			<CopyToOutputDirectory>Never</CopyToOutputDirectory>
 		</ApplicationDefinition>
 	</ItemGroup>
-
+	<ItemGroup>
+		<EmbeddedResource Include="Tools\esptool.exe" />
+	</ItemGroup>
+	<ItemGroup>
+		<!-- Superseded by EsptoolBootstrap / ElrsFlashService; safe to delete these files. -->
+		<Compile Remove="Services\EspFlasher\EmbeddedToolService.cs" />
+		<Compile Remove="Services\EspFlasher\ElrsDiagnosticsService.cs" />
+	</ItemGroup>
 </Project>

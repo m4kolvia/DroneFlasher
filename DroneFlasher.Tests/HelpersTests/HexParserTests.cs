@@ -1,4 +1,4 @@
-﻿using DroneFlasher.Helpers;
+using DroneFlasher.Helpers;
 using Xunit;
 
 namespace DroneFlasher.Tests.Helpers;
@@ -160,5 +160,44 @@ public class HexParserTests
         {
             File.Delete(path);
         }
+    }
+
+    [Fact]
+    public async Task ParseAsync_BadChecksum_ThrowsWithLineNumber()
+    {
+        var ex = await Assert.ThrowsAsync<HexFormatException>(() => ParseHexAsync(
+            ":020000040800F2",
+            ":02001000AABB88"));
+
+        Assert.Equal(2, ex.LineNumber);
+    }
+
+    [Fact]
+    public async Task ParseAsync_TruncatedRecord_Throws()
+    {
+        await Assert.ThrowsAsync<HexFormatException>(() => ParseHexAsync(":0400000001"));
+    }
+
+    [Fact]
+    public async Task ParseAsync_ExtendedSegmentAddress_ShiftsByFour()
+    {
+        var result = await ParseHexAsync(
+            ":020000021000EC",
+            ":0100000042BD",
+            ":00000001FF");
+
+        var block = Assert.Single(result);
+        Assert.Equal(0x10000u, block.Address);
+    }
+
+    [Fact]
+    public async Task ParseAsync_StartLinearAddressRecord_IsIgnored()
+    {
+        var result = await ParseHexAsync(
+            ":0100000001FE",
+            ":040000050800018965",
+            ":00000001FF");
+
+        Assert.Single(result);
     }
 }

@@ -1,72 +1,14 @@
-﻿using System.IO.Ports;
-using System.Management;
-using DroneFlasher.Constants;
-using LibUsbDotNet.LibUsb;
+﻿namespace DroneFlasher.Services.Firmware;
 
-namespace DroneFlasher.Services.Firmware;
-
-public class DfuWatcherService : IDisposable
+/// <summary>Lightweight polling helper used by auto mode to spot a board already in DFU.</summary>
+public class DfuWatcherService
 {
-    private readonly UsbContext _usbContext = new();
+    private readonly IDfuUsbClient _usbClient;
 
-    public async Task<bool> IsDeviceInDfuModeAsync()
+    public DfuWatcherService(IDfuUsbClient usbClient)
     {
-        return await Task.Run(() =>
-        {
-            try
-            {
-                using var deviceList = _usbContext.List();
-
-                return deviceList.Any(d => d.VendorId == DfuConstants.StmDfuVid && d.ProductId == DfuConstants.StmDfuPid);
-            }
-            catch
-            {
-                return false;
-            }
-        });
+        _usbClient = usbClient;
     }
 
-    public List<string> GetConnectedDevicesLog()
-    {
-        var log = new List<string>();
-        try
-        {
-            string[] comPorts = SerialPort.GetPortNames();
-            log.Add(comPorts.Length == 0 ? "Порти: не знайдено" : $"Порти: {string.Join(", ", comPorts.OrderBy(p => p))}");
-
-            using var searcher = new ManagementObjectSearcher("SELECT Name, DeviceID FROM Win32_PnPEntity WHERE Present = TRUE");
-
-            bool found = false;
-            foreach (ManagementObject device in searcher.Get())
-            {
-                string name = device["Name"]?.ToString() ?? string.Empty;
-                string deviceId = device["DeviceID"]?.ToString() ?? string.Empty;
-
-                bool isStm32 = name.Contains("STM32", StringComparison.OrdinalIgnoreCase)
-                            || name.Contains("BOOTLOADER", StringComparison.OrdinalIgnoreCase)
-                            || deviceId.Contains("VID_0483", StringComparison.OrdinalIgnoreCase);
-
-                if (isStm32)
-                {
-                    log.Add($"  {name} | ID: {deviceId}");
-                    found = true;
-                }
-            }
-
-            if (!found)
-                log.Add("  STM32 / BOOTLOADER не знайдено.");
-        }
-        catch (Exception ex)
-        {
-            log.Add($"[DFU] Помилка WMI: {ex.Message}");
-        }
-
-        return log;
-    }
-
-    public void Dispose()
-    {
-        _usbContext.Dispose();
-        GC.SuppressFinalize(this);
-    }
+    public Task<bool> IsDeviceInDfuModeAsync() => Task.Run(_usbClient.IsDevicePresent);
 }

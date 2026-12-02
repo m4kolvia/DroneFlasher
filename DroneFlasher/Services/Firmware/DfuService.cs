@@ -1,191 +1,264 @@
 ﻿using System.Diagnostics;
 using System.IO;
-using System.Windows.Media;
 using DroneFlasher.Constants;
+using DroneFlasher.Helpers;
+using DroneFlasher.Infrastructure;
 using DroneFlasher.Models;
-using LibUsbDotNet.LibUsb;
 
 namespace DroneFlasher.Services.Firmware;
 
+public sealed record FirmwareFlashOptions
+{
+    /// <summary>Read the flash back with DFU_UPLOAD and compare after writing.</summary>
+    public bool Verify { get; init; } = true;
+
+    public static FirmwareFlashOptions Default { get; } = new();
+}
+
+public enum FirmwareFlashOutcome
+{
+    /// <summary>Written (and verified) and the board left DFU on its own.</summary>
+    Completed,
+
+    /// <summary>Written (and verified) but the bootloader is still on the bus; a manual replug is needed.</summary>
+    CompletedNeedsReplug
+}
+
+/// <summary>
+/// STM32 flight-controller flashing: reboot into the ROM DFU bootloader and
+/// write an Intel-HEX image via DfuSe.
+/// </summary>
 public class DfuService
 {
-    private readonly IDfuUsbClient _usbClient;
+    private const int BootloaderWaitTimeoutMs = 10000;
+    private const int BootloaderPollIntervalMs = 100;
 
-    public DfuService(IDfuUsbClient? usbClient = null)
+    private readonly IDfuUsbClient _usbClient;
+    private readonly DfuTimings _timings;
+
+    public DfuService(IDfuUsbClient? usbClient = null, DfuTimings? timings = null)
     {
         _usbClient = usbClient ?? new DfuUsbClient();
+        _timings = timings ?? DfuTimings.Default;
     }
 
-    public async Task<bool> EnterBootloaderAndWaitAsync(string? portName, IProgress<string>? statusProgress = null, IProgress<LogEntry>? logProgress = null, CancellationToken ct = default)
+    public bool IsBootloaderPresent() => _usbClient.IsDevicePresent();
+
+    // ------------------------------------------------------------------ bootloader entry
+
+    public Task<bool> EnterBootloaderAndWaitAsync(string? portName, IProgress<string>? statusProgress = null, IProgress<LogEntry>? logProgress = null, CancellationToken ct = default) =>
+        EnterBootloaderAndWaitAsync(portName, new OperationReporter(statusProgress, logProgress), ct);
+
+    public async Task<bool> EnterBootloaderAndWaitAsync(string? portName, OperationReporter reporter, CancellationToken ct = default)
     {
-        statusProgress?.Report("Налаштування пристрою...");
+        var log = reporter.WithPrefix("DFU");
+        reporter.Status("Налаштування пристрою...");
 
         if (!string.IsNullOrWhiteSpace(portName))
         {
-            logProgress?.Report(new LogEntry($"[DFU] Переведення {portName} у Bootloader...", LogLevel.Warning));
-            await SerialBootloaderTrigger.RebootToBootloaderAsync(portName);
+            log.Log($"Переведення {portName} у Bootloader...", LogLevel.Warning);
+            await SerialBootloaderTrigger.RebootToBootloaderAsync(portName, log, ct);
         }
         else
         {
-            logProgress?.Report(new LogEntry("[DFU] Очікування безпосереднього підключення DFU...", LogLevel.Info));
+            log.Info("Очікування безпосереднього підключення DFU...");
         }
 
-        statusProgress?.Report("Очікування STM32 DFU Bootloader...");
-        logProgress?.Report(new LogEntry("[DFU] Очікування USB re-enumeration 0483:DF11...", LogLevel.Info));
+        reporter.Status("Очікування STM32 DFU Bootloader...");
+        log.Info("Очікування USB re-enumeration 0483:DF11...");
 
         var stopwatch = Stopwatch.StartNew();
-        const int timeoutMs = 10000;
-        const int pollIntervalMs = 100;
 
-        while (stopwatch.ElapsedMilliseconds < timeoutMs)
+        while (stopwatch.ElapsedMilliseconds < BootloaderWaitTimeoutMs)
         {
             ct.ThrowIfCancellationRequested();
 
             if (_usbClient.IsDevicePresent())
             {
-                stopwatch.Stop();
-                logProgress?.Report(new LogEntry($"[DFU] ✓ STM32 Bootloader 0483:DF11 знайдено за {stopwatch.ElapsedMilliseconds} мс.", LogLevel.Success));
-                logProgress?.Report(new LogEntry("[DFU] ✓ COM → DFU USB re-enumeration успішна.", LogLevel.Success));
-                statusProgress?.Report("STM32 DFU Bootloader знайдено.");
+                log.Success($"STM32 Bootloader 0483:DF11 знайдено за {stopwatch.ElapsedMilliseconds} мс.");
+                reporter.Status("STM32 DFU Bootloader знайдено.");
                 return true;
             }
 
-            await Task.Delay(pollIntervalMs, ct);
+            await Task.Delay(BootloaderPollIntervalMs, ct);
         }
 
-        stopwatch.Stop();
-        statusProgress?.Report("✖ DFU Bootloader не знайдено.");
-        logProgress?.Report(new LogEntry($"[DFU] ✖ 0483:DF11 не з'явився за {stopwatch.ElapsedMilliseconds} мс.", LogLevel.Error));
-        logProgress?.Report(new LogEntry("[DFU] Перевірте USB-кабель, живлення та драйвер WinUSB.", LogLevel.Warning));
-
+        reporter.Status("✖ DFU Bootloader не знайдено.");
+        log.Error($"0483:DF11 не з'явився за {stopwatch.ElapsedMilliseconds} мс.");
+        log.Warn("Перевірте USB-кабель, живлення та драйвер WinUSB.");
         return false;
     }
 
-    public async Task<bool> FlashFirmwareAsync(string filePath, IProgress<string>? statusProgress = null, IProgress<LogEntry>? logProgress = null, CancellationToken ct = default)
+    // ------------------------------------------------------------------ flashing
+
+    public Task<FirmwareFlashOutcome> FlashFirmwareAsync(string filePath, IProgress<string>? statusProgress = null, IProgress<LogEntry>? logProgress = null, CancellationToken ct = default) =>
+        FlashFirmwareAsync(filePath, new OperationReporter(statusProgress, logProgress), FirmwareFlashOptions.Default, ct);
+
+    public async Task<FirmwareFlashOutcome> FlashFirmwareAsync(string filePath, OperationReporter reporter, FirmwareFlashOptions? options = null, CancellationToken ct = default)
     {
+        options ??= FirmwareFlashOptions.Default;
+        var log = reporter.WithPrefix("DFU");
+
         if (!File.Exists(filePath))
             throw new FileNotFoundException("Файл прошивки не знайдено.", filePath);
 
-        return await Task.Run(async () =>
+        List<HexMemoryBlock> blocks = await FirmwareLoader.LoadAsync(filePath, ct);
+        if (blocks.Count == 0)
+            throw new InvalidOperationException("Файл не містить даних для запису.");
+
+        int totalBytes = blocks.Sum(b => b.Data.Length);
+        uint startAddress = blocks.Min(b => b.Address);
+        log.Info($"Прошивка підготовлена: {totalBytes / 1024.0:F1} КБ, {blocks.Count} сегмент(и), старт 0x{startAddress:X8}.");
+
+        if (startAddress < DfuConstants.DefaultBaseAddress)
+            log.Warn($"Початкова адреса 0x{startAddress:X8} нижче за 0x{DfuConstants.DefaultBaseAddress:X8} — перевірте, що це .hex для STM32.");
+
+        using IDfuTransport transport = await Task.Run(_usbClient.Open, ct);
+        log.Success("USB Interface 0 захоплено.");
+
+        var dfu = new DfuSeProtocol(transport, _timings, log);
+
+        // 1. Recover from any state left by an interrupted session.
+        await dfu.EnsureIdleAsync(ct);
+        log.Success("DFU у стані dfuIDLE.");
+
+        // 2. Erase.
+        reporter.Status("Стирання Flash-пам'яті...");
+        log.Log("Mass Erase... (на великих чипах до 1–2 хв)", LogLevel.Warning);
+        var eraseWatch = Stopwatch.StartNew();
+        await dfu.MassEraseAsync(ct);
+        log.Success($"Mass Erase завершено за {eraseWatch.Elapsed.TotalSeconds:F1} с.");
+
+        // 3. Write.
+        await WriteBlocksAsync(dfu, blocks, totalBytes, reporter, log, ct);
+        log.Success($"Записано {totalBytes} байт.");
+
+        // 4. Verify.
+        if (options.Verify)
+        {
+            await VerifyBlocksAsync(dfu, blocks, totalBytes, reporter, log, ct);
+            log.Success("Верифікацію пройдено: вміст Flash збігається з файлом.");
+        }
+
+        // 5. Leave DFU and start the application.
+        reporter.Status("Запуск прошивки...");
+        log.Info($"Вихід з DFU, старт з 0x{startAddress:X8}...");
+        await dfu.LeaveAsync(startAddress, ct);
+
+        bool detached = await WaitForDetachAsync(ct);
+        if (!detached)
+        {
+            log.Debug("Bootloader ще на шині — USB reset...");
+            try { dfu.ResetDevice(); } catch (Exception ex) { log.Debug($"USB reset: {ex.Message}"); }
+            detached = await WaitForDetachAsync(ct);
+        }
+
+        if (!detached)
+        {
+            log.Warn("Прошивку записано, але плата не вийшла з DFU автоматично. Перепідключіть USB.");
+            reporter.Status("Прошивку записано. Перепідключіть USB.");
+            return FirmwareFlashOutcome.CompletedNeedsReplug;
+        }
+
+        log.Success("Прошивання успішно завершено, плата перезапускається.");
+        reporter.Status("Прошивку записано!");
+        return FirmwareFlashOutcome.Completed;
+    }
+
+    private async Task WriteBlocksAsync(DfuSeProtocol dfu, List<HexMemoryBlock> blocks, int totalBytes, OperationReporter reporter, OperationReporter log, CancellationToken ct)
+    {
+        int written = 0;
+        var throttle = Stopwatch.StartNew();
+
+        foreach (HexMemoryBlock block in blocks)
         {
             ct.ThrowIfCancellationRequested();
+            log.Debug($"Сегмент 0x{block.Address:X8}, {block.Data.Length} байт.");
 
-            var memoryBlocks = await FirmwareLoader.LoadAsync(filePath, ct);
+            await dfu.SetAddressAsync(block.Address, ct);
 
-            if (memoryBlocks.Count == 0)
-                throw new InvalidOperationException("Файл не містить даних для запису.");
-
-            int totalBytes = memoryBlocks.Sum(x => x.Data.Length);
-            logProgress?.Report(new LogEntry($"[DFU] Прошивка підготовлена: {totalBytes / 1024.0:F1} КБ, {memoryBlocks.Count} сегментів.", Brushes.DodgerBlue));
-
-            using var context = new UsbContext();
-            using var deviceList = context.List();
-            var device = deviceList.FirstOrDefault(d => d.VendorId == DfuConstants.StmDfuVid && d.ProductId == DfuConstants.StmDfuPid);
-
-            if (device == null)
-                throw new InvalidOperationException("STM32 Bootloader 0483:DF11 не знайдено.");
-
-            logProgress?.Report(new LogEntry("[DFU] ✓ STM32 Bootloader знайдено.", LogLevel.Success));
-
-            if (!device.IsOpen)
-                device.Open();
-
-            bool interfaceClaimed = false;
-
-            try
+            foreach (var (blockNumber, offset, length) in EnumerateChunks(block.Data.Length, dfu.TransferSize))
             {
-                if (!device.ClaimInterface(0))
-                    throw new InvalidOperationException("[DFU] Не вдалося захопити DFU interface 0.");
+                byte[] chunk = block.Data.AsSpan(offset, length).ToArray();
+                await dfu.DownloadBlockAsync(blockNumber, chunk, ct);
 
-                interfaceClaimed = true;
-                await Task.Delay(100, ct);
-
-                logProgress?.Report(new LogEntry("[DFU] ✓ USB Interface 0 захоплено.", LogLevel.Success));
-                logProgress?.Report(new LogEntry("[DFU] CLRSTATUS → примусове очищення...", LogLevel.Warning));
-
-                await _usbClient.ClearStatusAsync(device, logProgress, ct);
-                var statusWatch = Stopwatch.StartNew();
-                logProgress?.Report(new LogEntry("[DFU] GETSTATUS → запит...", LogLevel.Gray));
-
-                var initialStatus = await _usbClient.GetStatusAsync(device, ct);
-                statusWatch.Stop();
-
-                logProgress?.Report(new LogEntry($"[DFU] GETSTATUS ← {statusWatch.ElapsedMilliseconds} мс: State={initialStatus.State}, Status={initialStatus.Status}, PollTimeout={initialStatus.PollTimeoutMs} мс", LogLevel.Gray));
-
-                if (initialStatus.Status != 0)
+                written += length;
+                if (throttle.ElapsedMilliseconds > 100 || written == totalBytes)
                 {
-                    logProgress?.Report(new LogEntry($"[DFU] ⚠ DFU Status={initialStatus.Status}, State={initialStatus.State}. Очищення помилки...", LogLevel.Warning));
-                    await _usbClient.ClearStatusAsync(device, logProgress, ct);
-                    initialStatus = await _usbClient.GetStatusAsync(device, ct);
+                    reporter.Status($"Запис Flash: {written / 1024} / {totalBytes / 1024} КБ ({written * 100L / totalBytes}%)");
+                    throttle.Restart();
+                }
+            }
+        }
+    }
+
+    private async Task VerifyBlocksAsync(DfuSeProtocol dfu, List<HexMemoryBlock> blocks, int totalBytes, OperationReporter reporter, OperationReporter log, CancellationToken ct)
+    {
+        int verified = 0;
+        var throttle = Stopwatch.StartNew();
+
+        foreach (HexMemoryBlock block in blocks)
+        {
+            // UPLOAD is only accepted from dfuIDLE / dfuUPLOAD-IDLE, so abort after SET_ADDRESS.
+            await dfu.EnsureIdleAsync(ct);
+            await dfu.SetAddressAsync(block.Address, ct);
+            await dfu.AbortAsync(ct);
+
+            foreach (var (blockNumber, offset, length) in EnumerateChunks(block.Data.Length, dfu.TransferSize))
+            {
+                byte[] readBack = await dfu.UploadBlockAsync(blockNumber, length, ct);
+                ReadOnlySpan<byte> expected = block.Data.AsSpan(offset, length);
+
+                if (!expected.SequenceEqual(readBack))
+                {
+                    int mismatch = FirstMismatch(expected, readBack);
+                    uint address = block.Address + (uint)(offset + mismatch);
+                    throw new DfuProtocolException(
+                        $"Верифікація не пройдена за адресою 0x{address:X8}: очікувалось 0x{expected[mismatch]:X2}, прочитано 0x{readBack[mismatch]:X2}.");
                 }
 
-                if (initialStatus.Status != 0)
-                    throw new InvalidOperationException($"DFU помилка: Status={initialStatus.Status}, State={initialStatus.State}");
-
-                if (initialStatus.State != DfuConstants.DFU_STATE_DFU_IDLE)
-                    throw new InvalidOperationException($"DFU не готовий до запису. Поточний State={initialStatus.State}");
-
-                logProgress?.Report(new LogEntry("[DFU] ✓ DFU знаходиться у стані IDLE.", Brushes.LimeGreen));
-                statusProgress?.Report("Стирання Flash-пам'яті...");
-                logProgress?.Report(new LogEntry("[DFU] Початок Mass Erase...", Brushes.Orange));
-
-                await _usbClient.ExecuteMassEraseAsync(device, logProgress, ct);
-
-                logProgress?.Report(new LogEntry("[DFU] ✓ Mass Erase завершено, DFU готовий до запису.", Brushes.LimeGreen));
-
-                int writtenBytes = 0;
-                var progressWatch = Stopwatch.StartNew();
-
-                foreach (var block in memoryBlocks)
+                verified += length;
+                if (throttle.ElapsedMilliseconds > 100 || verified == totalBytes)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    logProgress?.Report(new LogEntry($"[DFU] Запис сегмента 0x{block.Address:X8}, {block.Data.Length} байт.", Brushes.LightBlue));
-
-                    await _usbClient.SetAddressAsync(device, block.Address, ct);
-
-                    ushort blockNumber = 2;
-                    int offset = 0;
-
-                    while (offset < block.Data.Length)
-                    {
-                        ct.ThrowIfCancellationRequested();
-
-                        int chunkSize = Math.Min(DfuConstants.TransferBlockSize, block.Data.Length - offset);
-                        byte[] chunk = new byte[chunkSize];
-                        Buffer.BlockCopy(block.Data, offset, chunk, 0, chunkSize);
-
-                        await _usbClient.DownloadBlockAsync(device, blockNumber++, chunk, ct);
-
-                        offset += chunkSize;
-                        writtenBytes += chunkSize;
-
-                        if (progressWatch.ElapsedMilliseconds > 100 || writtenBytes == totalBytes)
-                        {
-                            int percent = writtenBytes * 100 / totalBytes;
-                            statusProgress?.Report($"Запис Flash: {writtenBytes / 1024} / {totalBytes / 1024} КБ ({percent}%)");
-                            progressWatch.Restart();
-                        }
-                    }
+                    reporter.Status($"Перевірка Flash: {verified * 100L / totalBytes}%");
+                    throttle.Restart();
                 }
+            }
+        }
 
-                statusProgress?.Report("Запуск прошивки...");
-                logProgress?.Report(new LogEntry("[DFU] Перезавантаження контролера...", Brushes.LightBlue));
+        await dfu.EnsureIdleAsync(ct);
+        log.Trace("Верифікацію завершено.");
+    }
 
-                await _usbClient.LeaveDfuAsync(device, logProgress, ct);
-
-                statusProgress?.Report("Готово!");
-                logProgress?.Report(new LogEntry("[DFU] ✓ Прошивання успішно завершено!", Brushes.LimeGreen));
-
+    private async Task<bool> WaitForDetachAsync(CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < _timings.DetachTimeout)
+        {
+            if (!_usbClient.IsDevicePresent())
                 return true;
-            }
-            finally
-            {
-                if (interfaceClaimed)
-                {
-                    try { device.ReleaseInterface(0); } catch { }
-                }
-                try { if (device.IsOpen) device.Close(); } catch { }
-            }
-        }, ct);
+            await Task.Delay(_timings.PresencePollInterval, ct);
+        }
+        return !_usbClient.IsDevicePresent();
+    }
+
+    /// <summary>Splits a segment into DfuSe blocks: (wBlockNum, offset, length), wBlockNum starting at 2.</summary>
+    public static IEnumerable<(ushort BlockNumber, int Offset, int Length)> EnumerateChunks(int dataLength, int transferSize)
+    {
+        int maxBlocks = ushort.MaxValue - DfuConstants.DfuSeFirstDataBlock + 1;
+        if ((dataLength + transferSize - 1) / transferSize > maxBlocks)
+            throw new InvalidOperationException("Сегмент прошивки завеликий для одного DfuSe-запису.");
+
+        ushort blockNumber = DfuConstants.DfuSeFirstDataBlock;
+        for (int offset = 0; offset < dataLength; offset += transferSize)
+            yield return (blockNumber++, offset, Math.Min(transferSize, dataLength - offset));
+    }
+
+    private static int FirstMismatch(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        int n = Math.Min(a.Length, b.Length);
+        for (int i = 0; i < n; i++)
+            if (a[i] != b[i]) return i;
+        return n;
     }
 }

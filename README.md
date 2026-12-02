@@ -136,7 +136,51 @@ Ideal for configuring multiple devices in sequence.
 2. Connect your flight controller and ensure its virtual COM port is available.
 3. Start the process and let DroneFlasher execute the configuration commands.
 4. The application uses `batch start` / `batch end` to streamline command execution, filters unsupported structural commands, and reports CLI errors in the log.
+   If the file contains a `defaults` line (every Betaflight `diff` / `diff all` does), the board is first reset with
+   `defaults nosave`, exactly like Betaflight Configurator, so the result matches the file instead of being layered
+   over the board's previous settings. Before sending anything, the file header is compared with the board's
+   `version` output and any firmware/board mismatch is reported as a warning.
 5. The process is finalized with a `save` command to apply the configuration.
+
+### 4. Flashing an ExpressLRS Receiver (`.bin`)
+
+1. Select the ELRS receiver firmware (`.bin`, **not** `.bin.gz`).
+2. Connect the flight controller (receiver wired to its Serial RX UART and powered).
+3. DroneFlasher enables Betaflight `serialpassthrough`, asks the receiver to reboot into its ROM bootloader,
+   performs its own ROM handshake and chip detection, checks the firmware/chip match, then runs a single
+   `esptool write_flash`.
+4. When finished, **power-cycle the drone** to leave passthrough.
+
+---
+
+## 🧱 Architecture
+
+```
+DroneFlasher/
+├── Infrastructure/            OperationReporter (status + log), ISerialLink (byte-level serial)
+├── Services/
+│   ├── Firmware/              STM32 DFU
+│   │   ├── IDfuUsbClient      device discovery + IDfuTransport (raw control transfers)
+│   │   ├── DfuUsbClient       libusb implementation
+│   │   ├── DfuSeProtocol      DfuSe state machine (GETSTATUS polling, ABORT/CLRSTATUS recovery,
+│   │   │                      erase/write/upload/leave)
+│   │   ├── DfuService         bootloader entry + erase → write → verify → leave
+│   │   └── SerialBootloaderTrigger   "#" + "bl" over the FC's COM port
+│   ├── Configuration/         Betaflight CLI dump/diff restore (batch mode, save validation)
+│   ├── EspFlasher/            ExpressLRS receiver
+│   │   ├── BetaflightPassthroughService   CLI → serialpassthrough, CRSF "bl" request
+│   │   ├── CrsfBootloader / BetaflightCliParser   pure protocol helpers
+│   │   ├── EspRomProtocol / EspRomClient  SLIP + ROM SYNC/READ_REG handshake & chip detection
+│   │   ├── EsptoolRunner / EspFlasherService   esptool process + typed commands
+│   │   └── ElrsFlashService               end-to-end receiver workflow
+│   ├── Usb/                   FC COM-port discovery and (re)appearance waiting
+│   └── Pipeline/FlashPipeline firmware → configuration → ELRS orchestration
+└── ViewModels/MainViewModel   UI state, commands, auto mode, cancellation
+```
+
+Hardware-facing pieces sit behind small interfaces (`IDfuUsbClient`/`IDfuTransport`, `ISerialLink`,
+`IEsptoolRunner`), so the test project drives the full DFU and ELRS flows against simulated devices
+(`DroneFlasher.Tests/Fakes`). Run `dotnet test DroneFlasher.slnx`.
 
 ---
 
@@ -146,7 +190,9 @@ Ideal for configuring multiple devices in sequence.
 |:------|:------------------|
 | **Device not detected (DFU timeout)** | Try a different USB cable that supports data transfer. In Windows Device Manager, check that the STM32 Bootloader is using a compatible **WinUSB** driver. |
 | **Flashing fails or stops midway** | Check the USB connection and retry. If necessary, disconnect the board, hold the physical `BOOT` button while reconnecting USB, and start the process again. |
-| **CLI errors during configuration** | Review the application log to identify rejected commands. Errors may occur when commands are incompatible with the installed firmware version. |
+| **CLI errors during configuration** | Review the application log to identify rejected commands. Errors may occur when commands are incompatible with the installed firmware version. If Betaflight rejects `save` because of batch errors, the run fails explicitly — the configuration was **not** saved. |
+| **ELRS: "Немає відповіді від ROM bootloader ESP"** | Check RX↔FC wiring (TX/RX crossed), receiver power, and that the UART is configured as Serial RX. Power-cycle the drone before retrying — passthrough stays active until power-off. |
+| **ELRS: "НЕСУМІСНІСТЬ"** | The `.bin` was built for a different chip (e.g. ESP32 firmware on an ESP8285 receiver). Pick the correct target in the ELRS configurator. |
 
 ---
 

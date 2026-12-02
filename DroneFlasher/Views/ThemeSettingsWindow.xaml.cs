@@ -1,4 +1,5 @@
-﻿using DroneFlasher.Helpers;
+using DroneFlasher.Helpers;
+using DroneFlasher.Services.Notifications;
 using DroneFlasher.ViewModels;
 using Microsoft.Win32;
 using System.Windows;
@@ -8,7 +9,7 @@ namespace DroneFlasher.Views
 {
     public partial class ThemeSettingsWindow : Window
     {
-        public ThemeSettingsWindow(MainWindow mainWindow)
+        public ThemeSettingsWindow(MainWindow mainWindow, SoundNotificationService sounds)
         {
             InitializeComponent();
 
@@ -43,6 +44,21 @@ namespace DroneFlasher.Views
                         MessageBoxButton.OK,
                         MessageBoxImage.Error)
             );
+
+            SoundsCard.DataContext = new SoundSettingsViewModel(
+                sounds,
+                pickFile: () =>
+                {
+                    var dlg = new OpenFileDialog
+                    {
+                        Title = "Оберіть звук сповіщення",
+                        Filter = SoundNotificationService.FileDialogFilter,
+                        CheckFileExists = true
+                    };
+                    return dlg.ShowDialog(this) == true ? dlg.FileName : null;
+                },
+                showError: (title, message) =>
+                    MessageBox.Show(this, message, title, MessageBoxButton.OK, MessageBoxImage.Warning));
         }
 
         private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)

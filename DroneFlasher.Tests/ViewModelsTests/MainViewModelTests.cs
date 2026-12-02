@@ -1,4 +1,4 @@
-﻿using DroneFlasher.Models;
+using DroneFlasher.Models;
 using DroneFlasher.Services.Configuration;
 using DroneFlasher.Services.Firmware;
 using DroneFlasher.Services.Usb;
@@ -16,11 +16,14 @@ namespace DroneFlasher.Tests.ViewModelsTests
         {
             // Оскільки ми тестуємо логіку ViewModel, а не самі сервіси USB/COM, 
             // для таких тестів можна передати null або мінімальні реалізації.
+            // The constructor must not touch any service (startup I/O lives in InitializeAsync).
             return new MainViewModel(
-                configService: null!,
+                pipeline: null!,
                 dfuService: null!,
                 dfuWatcherService: null!,
-                fcWatcherService: null!
+                fcWatcherService: null!,
+                elrsService: null!,
+                espFlasher: null!
             );
         }
 
@@ -118,6 +121,42 @@ namespace DroneFlasher.Tests.ViewModelsTests
 
             // Assert
             Assert.False(vm.IsAutoFlashEnabled);
+        }
+
+        [Fact]
+        public void AutoDetection_RequiresDeviceOnConsecutiveScans()
+        {
+            var vm = CreateViewModel();
+            var stable = typeof(MainViewModel).GetMethod("IsStableDetection",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            bool Seen(string key) => (bool)stable.Invoke(vm, [key])!;
+
+            // A one-off blip, then a different port: never stable.
+            Assert.False(Seen("COM7"));
+            Assert.False(Seen("COM9"));
+            Assert.False(Seen("COM9"));
+
+            // Third consecutive sighting of the same port: start.
+            Assert.True(Seen("COM9"));
+        }
+
+        [Fact]
+        public void DebugEntries_HiddenUntilDetailedModeIsOn()
+        {
+            var vm = CreateViewModel();
+            var add = typeof(MainViewModel).GetMethod("AddLogEntry",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+            add.Invoke(vm, [new LogEntry("user line", LogLevel.Info)]);
+            add.Invoke(vm, [new LogEntry("esptool raw", LogLevel.Debug)]);
+
+            Assert.Single(vm.LogEntries);
+
+            vm.ShowDebugLog = true;
+            Assert.Equal(2, vm.LogEntries.Count);
+
+            vm.ShowDebugLog = false;
+            Assert.Equal("user line", Assert.Single(vm.LogEntries).Text);
         }
 
         [Fact]

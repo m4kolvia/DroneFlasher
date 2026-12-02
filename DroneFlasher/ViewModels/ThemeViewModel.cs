@@ -105,7 +105,14 @@ namespace DroneFlasher.ViewModels
                 new("Nebula", "Космічний пурпурний", "#C084FC", "Nebula")
             };
 
-            SelectThemeCommand = new RelayCommand(param => ExecuteSelectTheme(param as string));
+            SelectThemeCommand = new RelayCommand(
+    param =>
+    {
+        if (param is string themeKey)
+        {
+            ExecuteSelectTheme(themeKey);
+        }
+    });
             SelectImageCommand = new RelayCommand(_ => ExecuteSelectImage());
             ClearImageCommand = new RelayCommand(_ => ExecuteClearImage());
 

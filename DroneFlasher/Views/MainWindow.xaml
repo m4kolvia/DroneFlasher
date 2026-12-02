@@ -4,7 +4,7 @@
         xmlns:vm="clr-namespace:DroneFlasher.ViewModels"
         xmlns:helpers="clr-namespace:DroneFlasher.Helpers"
         Title="Рука допомоги"
-        Height="580"
+        Height="680"
         Width="980"
         Background="{DynamicResource WindowBackgroundBrush}"
         Foreground="{DynamicResource PrimaryTextBrush}"
@@ -362,16 +362,18 @@
         </Grid>
 
         <!-- MAIN CONTENT -->
-        <Grid Grid.Row="1" Margin="20,10,20,20">
+        <!-- Content is capped and centred so a maximised window doesn't turn the console into a wall. -->
+        <Grid Grid.Row="1" Margin="20,10,20,20" MaxWidth="1500" HorizontalAlignment="Stretch">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="460"/>
+                <ColumnDefinition Width="5*" MinWidth="460" MaxWidth="760"/>
                 <ColumnDefinition Width="16"/>
-                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="4*" MinWidth="320" MaxWidth="700"/>
             </Grid.ColumnDefinitions>
 
             <!-- LEFT COLUMN -->
             <Grid Grid.Column="0">
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
@@ -426,9 +428,25 @@
                 <!-- 2. Configuration -->
                 <Border Grid.Row="1" Background="{DynamicResource CardBackgroundBrush}" CornerRadius="8" Padding="16,14" Margin="0,0,0,16" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
                     <StackPanel>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
                             <TextBlock Text="2. Конфігурація (Dump / Diff / Backup)" Foreground="{DynamicResource HeadingTextBrush}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center"/>
-                        </StackPanel>
+
+                            <!-- Independent of the selected file and of auto mode -->
+                            <Button Grid.Column="1"
+                                    Style="{StaticResource ModernButton}"
+                                    Command="{Binding ReadDiffCommand}"
+                                    Padding="10,4"
+                                    ToolTip="Прочитати налаштування з підключеного борту (diff all) і зберегти у файл. Не впливає на автозапуск.">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE896;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Вивантажити з борту" FontSize="11" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
 
                         <Grid>
                             <Grid.ColumnDefinitions>
@@ -465,8 +483,53 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 3. RUN MODE -->
-                <Border Grid.Row="2" Background="{DynamicResource CardSecondaryBackgroundBrush}" BorderBrush="{DynamicResource InactiveButtonBackgroundBrush}" BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,12">
+                <!-- 3. ELRS FIRMWARE -->
+                <Border Grid.Row="2" Background="{DynamicResource CardBackgroundBrush}" CornerRadius="8" Padding="16,14" Margin="0,0,0,16" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,10">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="3. Прошивка ELRS (TX/RX)" Foreground="{DynamicResource HeadingTextBrush}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center"/>
+                                <TextBlock Text="(.bin)" Foreground="{DynamicResource MutedTextBrush}" FontSize="12" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <TextBox Grid.Column="0" 
+                                     Style="{StaticResource ModernTextBox}" 
+                                     Text="{Binding ElrsPath, UpdateSourceTrigger=PropertyChanged}"/>
+
+                            <Button Grid.Column="1"
+                                    Style="{StaticResource ClearButtonStyle}"
+                                    Command="{Binding ClearElrsCommand}"
+                                    Margin="8,0,0,0"
+                                    Padding="12,8"
+                                    ToolTip="Очистити прошивку ELRS">
+                                <TextBlock Text="&#xE711;"
+                                           FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                           FontSize="11"
+                                           FontWeight="Bold"
+                                           VerticalAlignment="Center"/>
+                            </Button>
+
+                            <Button Grid.Column="2" Style="{StaticResource ModernButton}" 
+                                    Command="{Binding SelectElrsCommand}" Margin="6,0,0,0" Padding="12,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE838;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Огляд" FontSize="12" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+                
+                <!-- 4. RUN MODE -->
+                <Border Grid.Row="3" Background="{DynamicResource CardSecondaryBackgroundBrush}" BorderBrush="{DynamicResource InactiveButtonBackgroundBrush}" BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,12">
                     <StackPanel>
                         <Grid Margin="0,0,0,14">
                             <TextBlock Text="РЕЖИМ ЗАПУСКУ" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource SectionLabelBrush}" VerticalAlignment="Center"/>
@@ -551,8 +614,8 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 4. STATUS -->
-                <Border Grid.Row="3"
+                <!-- 5. STATUS -->
+                <Border Grid.Row="4"
                         Background="{DynamicResource CardBackgroundBrush}"
                         CornerRadius="8"
                         BorderThickness="1"
@@ -578,15 +641,33 @@
                             <Border Grid.Column="1"
                                     Padding="12,10"
                                     Background="Transparent">
+                                <Grid>
+                                    <TextBlock Text="{Binding StatusText}"
+                                               Foreground="{DynamicResource PrimaryTextBrush}"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               TextWrapping="Wrap"
+                                               TextAlignment="Center"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"/>
 
-                                <TextBlock Text="{Binding StatusText}"
-                                           Foreground="{DynamicResource PrimaryTextBrush}"
-                                           FontSize="14"
-                                           FontWeight="SemiBold"
-                                           TextWrapping="Wrap"
-                                           TextAlignment="Center"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center"/>
+                                    <!-- Cancel: visible only while an operation is running -->
+                                    <Button Command="{Binding CancelCommand}"
+                                            Style="{StaticResource ManualStartButton}"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Bottom"
+                                            Padding="11,6"
+                                            ToolTip="Зупинити поточну операцію">
+                                        <Button.Visibility>
+                                            <Binding Path="IsBusy">
+                                                <Binding.Converter>
+                                                    <BooleanToVisibilityConverter/>
+                                                </Binding.Converter>
+                                            </Binding>
+                                        </Button.Visibility>
+                                        <TextBlock Text="Скасувати" FontSize="11" FontWeight="Bold"/>
+                                    </Button>
+                                </Grid>
                             </Border>
                         </Grid>
                     </Grid>
@@ -612,6 +693,14 @@
                         </StackPanel>
 
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <CheckBox Content="Детально"
+                                      IsChecked="{Binding ShowDebugLog}"
+                                      Foreground="{DynamicResource MutedActionTextBrush}"
+                                      FontSize="11"
+                                      VerticalAlignment="Center"
+                                      Margin="0,0,12,0"
+                                      ToolTip="Показувати технічні подробиці (вивід esptool, протокол). Кнопка «Копіювати» завжди копіює повний журнал."/>
+
                             <Button Content="Копіювати"
                                     Command="{Binding CopyLogCommand}"
                                     Style="{StaticResource LinkButtonStyle}"

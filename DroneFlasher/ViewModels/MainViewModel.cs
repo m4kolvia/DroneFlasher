@@ -1,73 +1,140 @@
-﻿using DroneFlasher.Helpers;
-using DroneFlasher.Models;
-using DroneFlasher.Services.Configuration;
-using DroneFlasher.Services.Firmware;
-using DroneFlasher.Services.Usb;
-using LibUsbDotNet.LibUsb;
-using Microsoft.Win32;
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.IO;
-using System.IO.Ports;
 using System.Windows;
-using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using DroneFlasher.Helpers;
+using DroneFlasher.Infrastructure;
+using DroneFlasher.Models;
+using DroneFlasher.Services.Configuration;
+using DroneFlasher.Services.EspFlasher;
+using DroneFlasher.Services.Firmware;
+using DroneFlasher.Services.Notifications;
+using DroneFlasher.Services.Pipeline;
+using DroneFlasher.Services.Usb;
+using Microsoft.Win32;
 
 namespace DroneFlasher.ViewModels;
 
+/// <summary>
+/// UI state and commands. All device work is delegated to <see cref="FlashPipeline"/>
+/// and the individual services; this class only decides *when* to run them.
+/// </summary>
 public class MainViewModel : BaseViewModel
 {
+    private const int MaxLogEntries = 1500;
+    private const string AwaitingDfuDevice = "DFU_DEVICE";
+
+    private readonly FlashPipeline _pipeline;
+    private readonly DfuService _dfuService;
+    private readonly DfuWatcherService _dfuWatcher;
+    private readonly FlightControllerWatcherService _fcWatcher;
+    private readonly ElrsFlashService _elrsService;
+    private readonly EspFlasherService _espFlasher;
+    private readonly SoundNotificationService? _sounds;
+    private readonly ConfigBackupService? _configBackup;
+
+    private readonly DispatcherTimer _scanTimer;
+    private readonly SemaphoreSlim _runLock = new(1, 1);
+    private CancellationTokenSource? _runCts;
     private string? _deviceAwaitingDisconnect;
     private bool _isScanning;
-    private bool _isBusy;
-    private readonly DispatcherTimer _scanTimer;
-    private readonly SemaphoreSlim _pipelineLock = new(1, 1);
+    private bool _finalStatusSet; // ignore late Progress<string> posts once a run has a final status
+
+    /// <summary>
+    /// Auto mode starts only after a device has been seen on this many consecutive scans
+    /// (500 ms apart). A USB device that blips for a moment (re-enumeration after USB
+    /// power-saving, a flaky cable, a phantom COM entry) must never start a flash.
+    /// </summary>
+    internal const int StableScansRequired = 3;
+    private const string DfuDetectionKey = "\u0000DFU";
+    private string? _pendingDetection;
+    private int _pendingDetectionCount;
+
+    /// <summary>What the console shows (debug detail filtered out unless <see cref="ShowDebugLog"/>).</summary>
     public ObservableCollection<LogEntry> LogEntries { get; } = new();
 
+    /// <summary>Everything, including debug detail — this is what "Копіювати" puts on the clipboard.</summary>
+    private readonly List<LogEntry> _allLogEntries = new();
+
     public ICommand CopyLogCommand { get; }
-    public ICommand TestDfuCommand { get; }
+    public ICommand ClearLogCommand { get; }
     public ICommand SelectDumpCommand { get; }
     public ICommand SelectFirmwareCommand { get; }
-    public ICommand ManualFlashCommand { get; }
-    public ICommand ClearLogCommand { get; }
+    public ICommand SelectElrsCommand { get; }
     public ICommand ClearFirmwareCommand { get; }
     public ICommand ClearDumpCommand { get; }
+    public ICommand ClearElrsCommand { get; }
+    public ICommand ManualFlashCommand { get; }
     public ICommand ToggleAutoFlashCommand { get; }
+    public ICommand TestDfuCommand { get; }
+    public ICommand RunDiagnosticsCommand { get; }
+    public ICommand CancelCommand { get; }
+    public ICommand ReadDiffCommand { get; }
 
-    private readonly ConfigurationService _configService;
-    private readonly DfuService _dfuService;
-    private readonly DfuWatcherService _dfuWatcherService;
-    private readonly FlightControllerWatcherService _fcWatcherService;
-
-    public MainViewModel(ConfigurationService configService, DfuService dfuService, DfuWatcherService dfuWatcherService, FlightControllerWatcherService fcWatcherService)
+    public MainViewModel(
+        FlashPipeline pipeline,
+        DfuService dfuService,
+        DfuWatcherService dfuWatcherService,
+        FlightControllerWatcherService fcWatcherService,
+        ElrsFlashService elrsService,
+        EspFlasherService espFlasher,
+        SoundNotificationService? sounds = null,
+        ConfigBackupService? configBackup = null)
     {
-        _configService = configService;
+        _sounds = sounds;
+        _configBackup = configBackup;
+        _pipeline = pipeline;
         _dfuService = dfuService;
-        _dfuWatcherService = dfuWatcherService;
-        _fcWatcherService = fcWatcherService;
+        _dfuWatcher = dfuWatcherService;
+        _fcWatcher = fcWatcherService;
+        _elrsService = elrsService;
+        _espFlasher = espFlasher;
 
         _scanTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _scanTimer.Tick += ScanTimer_Tick;
+
         CopyLogCommand = new RelayCommand(_ => CopyEntireLog());
-        SelectDumpCommand = new RelayCommand(_ => SelectFile(p => DumpPath = p, "TXT files (*.txt)|*.txt"));
+        ClearLogCommand = new RelayCommand(_ => ClearLog());
         SelectFirmwareCommand = new RelayCommand(_ => SelectFile(p => FirmwarePath = p, "HEX files (*.hex)|*.hex"));
-        ManualFlashCommand = new RelayCommand(async _ => await ExecuteManualFlashAsync(), _ => !IsBusy);
-        TestDfuCommand = new RelayCommand(async _ => await ExecuteTestDfuAsync(), _ => !IsBusy);
-        ClearLogCommand = new RelayCommand(_ => LogEntries.Clear());
+        SelectDumpCommand = new RelayCommand(_ => SelectFile(p => DumpPath = p, "Конфігурація Betaflight (*.txt;*.diff;*.dump;*.cli)|*.txt;*.diff;*.dump;*.cli|All files (*.*)|*.*"));
+        SelectElrsCommand = new RelayCommand(_ => SelectFile(p => ElrsPath = p, "BIN files (*.bin)|*.bin"));
         ClearFirmwareCommand = new RelayCommand(_ => FirmwarePath = string.Empty, _ => !string.IsNullOrEmpty(FirmwarePath));
         ClearDumpCommand = new RelayCommand(_ => DumpPath = string.Empty, _ => !string.IsNullOrEmpty(DumpPath));
-        ToggleAutoFlashCommand = new RelayCommand(
-        _ => IsAutoFlashEnabled = !IsAutoFlashEnabled);
+        ClearElrsCommand = new RelayCommand(_ => ElrsPath = string.Empty, _ => !string.IsNullOrEmpty(ElrsPath));
+        ManualFlashCommand = new RelayCommand(async _ => await ExecuteManualFlashAsync(), _ => !IsBusy);
+        ToggleAutoFlashCommand = new RelayCommand(_ => IsAutoFlashEnabled = !IsAutoFlashEnabled);
+        TestDfuCommand = new RelayCommand(async _ => await ExecuteTestDfuAsync(), _ => !IsBusy);
+        RunDiagnosticsCommand = new RelayCommand(async _ => await ExecuteElrsDiagnosticsAsync(), _ => !IsBusy);
+        CancelCommand = new RelayCommand(_ => _runCts?.Cancel(), _ => IsBusy);
+        ReadDiffCommand = new RelayCommand(async _ => await ExecuteReadDiffAsync(), _ => !IsBusy && _configBackup is not null);
     }
 
-    #region Bindable Properties
+    /// <summary>One-time startup work (kept out of the constructor so the VM is cheap to create and test).</summary>
+    public async Task InitializeAsync()
+    {
+        AddLog("[STARTUP] Перевірка esptool.exe...", LogLevel.Gray);
+        try
+        {
+            string path = await Task.Run(EsptoolBootstrap.Initialize);
+            bool ok = await _espFlasher.CheckVersionAsync(OperationReporter.Null);
+            AddLog(ok ? $"[STARTUP] ✓ esptool готовий ({new FileInfo(path).Length:N0} байт)." : "[STARTUP] ✖ esptool.exe не вдалося запустити.",
+                ok ? LogLevel.Success : LogLevel.Error);
+        }
+        catch (Exception ex)
+        {
+            AddLog($"[STARTUP] ✖ Помилка підготовки esptool: {ex.Message}", LogLevel.Error);
+        }
+    }
 
+    #region Bindable properties
+
+    private bool _isBusy;
     public bool IsBusy
     {
         get => _isBusy;
-        set
+        private set
         {
             if (SetField(ref _isBusy, value))
                 CommandManager.InvalidateRequerySuggested();
@@ -88,6 +155,20 @@ public class MainViewModel : BaseViewModel
         set => SetField(ref _statusBrush, value);
     }
 
+    private bool _showDebugLog;
+    /// <summary>"Детально": also show raw tool output and protocol traces in the console.</summary>
+    public bool ShowDebugLog
+    {
+        get => _showDebugLog;
+        set
+        {
+            if (!SetField(ref _showDebugLog, value)) return;
+            LogEntries.Clear();
+            foreach (LogEntry entry in _allLogEntries.Where(IsVisible))
+                LogEntries.Add(entry);
+        }
+    }
+
     private bool _isAutoFlashEnabled;
     public bool IsAutoFlashEnabled
     {
@@ -96,19 +177,12 @@ public class MainViewModel : BaseViewModel
         {
             if (!SetField(ref _isAutoFlashEnabled, value)) return;
 
-            if (value)
-            {
-                _deviceAwaitingDisconnect = null;
-                ValidateAndSetStatus();
-                _scanTimer.Start();
-            }
-            else
-            {
-                _scanTimer.Stop();
-                _deviceAwaitingDisconnect = null;
+            _deviceAwaitingDisconnect = null;
+            ValidateAndSetStatus();
 
-                ValidateAndSetStatus();
-            }
+            ResetPendingDetection();
+            if (value) _scanTimer.Start();
+            else _scanTimer.Stop();
         }
     }
 
@@ -116,247 +190,141 @@ public class MainViewModel : BaseViewModel
     public string FirmwarePath
     {
         get => _firmwarePath;
-        set
-        {
-            string sanitized = value?.Trim().Trim('"') ?? string.Empty;
-
-            if (SetField(ref _firmwarePath, sanitized))
-            {
-                OnConfigurationFilesChanged();
-                CommandManager.InvalidateRequerySuggested();
-            }
-        }
+        set => SetPath(ref _firmwarePath, value);
     }
 
     private string _dumpPath = string.Empty;
     public string DumpPath
     {
         get => _dumpPath;
-        set
-        {
-            string sanitized = value?.Trim().Trim('"') ?? string.Empty;
-
-            if (SetField(ref _dumpPath, sanitized))
-            {
-                OnConfigurationFilesChanged();
-                CommandManager.InvalidateRequerySuggested();
-            }
-        }
+        set => SetPath(ref _dumpPath, value);
     }
 
-    private void OnConfigurationFilesChanged()
+    private string _elrsPath = string.Empty;
+    public string ElrsPath
     {
-        if (IsAutoFlashEnabled && !IsBusy && string.IsNullOrEmpty(_deviceAwaitingDisconnect))
-        {
-            ValidateAndSetStatus();
-        }
+        get => _elrsPath;
+        set => SetPath(ref _elrsPath, value);
     }
+
+    private void SetPath(ref string field, string? value, [System.Runtime.CompilerServices.CallerMemberName] string? name = null)
+    {
+        string sanitized = value?.Trim().Trim('"') ?? string.Empty;
+        if (!SetField(ref field, sanitized, name)) return;
+
+        if (IsAutoFlashEnabled && !IsBusy && string.IsNullOrEmpty(_deviceAwaitingDisconnect))
+            ValidateAndSetStatus();
+
+        CommandManager.InvalidateRequerySuggested();
+    }
+
+    private FlashJob CurrentJob => new(FirmwarePath, DumpPath, ElrsPath);
+
     #endregion
 
-    private async Task ExecutePipelineAsync(string? portName)
+    #region Operations
+
+    /// <summary>Runs <paramref name="operation"/> exclusively with busy state, cancellation and uniform error reporting.</summary>
+    private async Task RunExclusiveAsync(Func<OperationReporter, CancellationToken, Task> operation, string failurePrefix, Action? onFailure = null)
     {
-        if (!await _pipelineLock.WaitAsync(0)) return;
+        if (!await _runLock.WaitAsync(0)) return;
 
         IsBusy = true;
-        LogEntries.Clear();
+        ClearLog();
+        _runCts = new CancellationTokenSource();
+        _finalStatusSet = false;
+
+        var reporter = new OperationReporter(
+            new Progress<string>(msg => { if (!_finalStatusSet) UpdateStatus(msg, Brushes.Orange); }),
+            new Progress<LogEntry>(AddLogEntry));
 
         try
         {
-            bool hasFirmware = !string.IsNullOrWhiteSpace(FirmwarePath) && File.Exists(FirmwarePath);
-            bool hasDump = !string.IsNullOrWhiteSpace(DumpPath) && File.Exists(DumpPath);
-
-            if (!hasFirmware && !hasDump)
-            {
-                UpdateStatus("Оберіть прошивку або конфігурацію!", Brushes.Orange);
-                return;
-            }
-
-            ValidateAndSetStatus();
-
-            IProgress<string> statusProgress = new Progress<string>(msg => UpdateStatus(msg, Brushes.Orange));
-            var logProgress = new Progress<LogEntry>(AddLogEntry);
-
-            if (hasFirmware)
-            {
-                bool isDfuReady = await _dfuService.EnterBootloaderAndWaitAsync(portName, statusProgress, logProgress);
-                if (!isDfuReady) throw new InvalidOperationException("Помилка підготовки STM32 Bootloader.");
-
-                UpdateStatus("Запис прошивки...", Brushes.DodgerBlue);
-                bool firmwareWritten = await _dfuService.FlashFirmwareAsync(FirmwarePath, statusProgress, logProgress);
-
-                if (!firmwareWritten)
-                {
-                    UpdateStatus("DFU перевірено. Прошивку не записано; конфігурацію не застосовано.", Brushes.Gold);
-                    AddLog("[DFU] Тест завершено. Запис прошивки пропущено.", Brushes.Gold);
-
-                    return;
-                }
-
-                if (hasDump)
-                {
-                    UpdateStatus("Очікування перезавантаження", Brushes.Orange);
-                    portName = await WaitForNewPortAsync(10);
-                    if (string.IsNullOrEmpty(portName))
-                        throw new InvalidOperationException("Плата не підключилася як COM-порт після прошивки!");
-
-                    await Task.Delay(1000);
-                }
-            }
-
-            if (hasDump)
-            {
-                if (string.IsNullOrEmpty(portName))
-                {
-                    var ports = await Task.Run(() => _fcWatcherService.GetFlightControllerPorts().ToArray());
-                    portName = ports.FirstOrDefault();
-                }
-
-                if (string.IsNullOrEmpty(portName))
-                    throw new InvalidOperationException("Не знайдено активний COM-порт польотника!");
-
-                await _configService.ApplyDumpAsync(portName, DumpPath, statusProgress, logProgress);
-
-                AddLog("[CONFIG] Перезавантаження після налаштувань...", Brushes.LimeGreen);
-                UpdateStatus("Перезавантаження після налаштувань...", Brushes.Orange);
-
-                var sw = Stopwatch.StartNew();
-                while (sw.ElapsedMilliseconds < 2000)
-                {
-                    if (!SerialPort.GetPortNames().Contains(portName, StringComparer.OrdinalIgnoreCase))
-                        break;
-
-                    await Task.Delay(50);
-                }
-
-                var reconnectedPort = await WaitForNewPortAsync(10);
-                if (!string.IsNullOrEmpty(reconnectedPort))
-                {
-                    portName = reconnectedPort;
-                }
-            }
-
-            if (string.IsNullOrEmpty(portName))
-            {
-                portName = await WaitForNewPortAsync(3);
-            }
-
-            if (IsAutoFlashEnabled)
-            {
-                UpdateStatus("ГОТОВО! ВІД'ЄДНАЙТЕ ДРОН", Brushes.LimeGreen);
-                _deviceAwaitingDisconnect = portName ?? "DFU_DEVICE";
-            }
-            else
-            {
-                if (hasFirmware && hasDump)
-                    UpdateStatus("ГОТОВО! ПРОШИВКУ ТА КОНФІГУРАЦІЮ ЗАСТОСОВАНО", Brushes.LimeGreen);
-                else if (hasFirmware)
-                    UpdateStatus("ГОТОВО! ПРОШИВКУ ЗАПИСАНО", Brushes.LimeGreen);
-                else if (hasDump)
-                    UpdateStatus("ГОТОВО! КОНФІГУРАЦІЮ ЗАСТОСОВАНО", Brushes.LimeGreen);
-
-                _deviceAwaitingDisconnect = null;
-            }
+            await operation(reporter, _runCts.Token);
         }
-        catch (Exception ex)
+        catch (OperationCanceledException)
         {
-            UpdateStatus($"ЗБІЙ: {ex.Message}", Brushes.IndianRed);
-            AddLog($"[PIPELINE] ✖ {ex.Message}", Brushes.IndianRed);
-
+            SetFinalStatus("Операцію скасовано.", Brushes.Orange);
+            AddLog("[PIPELINE] Скасовано користувачем.", LogLevel.Warning);
             _deviceAwaitingDisconnect = null;
         }
-        finally
-        {
-            IsBusy = false;
-            _pipelineLock.Release();
-        }
-    }
-
-    private async void ScanTimer_Tick(object? sender, EventArgs e)
-    {
-        if (_isScanning || IsBusy || !IsAutoFlashEnabled) return;
-
-        _isScanning = true;
-
-        try
-        {
-            bool hasFirmware = !string.IsNullOrWhiteSpace(FirmwarePath) && File.Exists(FirmwarePath);
-            bool hasDump = !string.IsNullOrWhiteSpace(DumpPath) && File.Exists(DumpPath);
-
-            if (!string.IsNullOrEmpty(_deviceAwaitingDisconnect))
-            {
-                bool isStillPlugged = await Task.Run(() => IsDronePhysicallyConnected());
-
-                if (isStillPlugged)
-                {
-                    return;
-                }
-
-                _deviceAwaitingDisconnect = null;
-                AddLog("[AUTO] Попередній борт фізично від'єднано.", Brushes.Gray);
-
-                if (hasFirmware || hasDump)
-                {
-                    UpdateStatus("Автозапуск: очікування дрона...", Brushes.DodgerBlue);
-                }
-                else
-                {
-                    UpdateStatus("Оберіть прошивку або конфігурацію!", Brushes.Orange);
-                }
-
-                return;
-            }
-
-            if (!hasFirmware && !hasDump) return;
-
-            if (hasFirmware)
-            {
-                bool isDfu = false;
-                try { isDfu = await _dfuWatcherService.IsDeviceInDfuModeAsync(); } catch { }
-
-                if (isDfu)
-                {
-                    AddLog("[AUTO] Виявлено борт у режимі DFU!", Brushes.LightGreen);
-                    await ExecutePipelineAsync(portName: null);
-                    return;
-                }
-            }
-
-            string[] ports = [];
-            try { ports = await Task.Run(() => _fcWatcherService.GetFlightControllerPorts().ToArray()); } catch { }
-
-            if (ports.Length > 0)
-            {
-                string targetPort = ports[0];
-                AddLog($"[AUTO] Виявлено польотник на {targetPort}!", Brushes.LightGreen);
-                await ExecutePipelineAsync(targetPort);
-            }
-        }
         catch (Exception ex)
         {
-            Debug.WriteLine($"Timer error: {ex.Message}");
+            SetFinalStatus($"{failurePrefix}: {ex.Message}", Brushes.IndianRed);
+            AddLog($"[PIPELINE] ✖ {ex.Message}", LogLevel.Error);
+            _deviceAwaitingDisconnect = null;
+            onFailure?.Invoke();
         }
         finally
         {
-            _isScanning = false;
+            _runCts.Dispose();
+            _runCts = null;
+            IsBusy = false;
+            _runLock.Release();
         }
     }
-    
+
+    /// <param name="trigger">Why auto mode started (logged after the console is cleared, so it stays visible).</param>
+    private Task ExecutePipelineAsync(string? portName, params LogEntry[] trigger) => RunExclusiveAsync(async (reporter, ct) =>
+    {
+        foreach (LogEntry entry in trigger)
+            AddLogEntry(entry);
+
+        FlashJob job = CurrentJob;
+        if (job.IsEmpty)
+        {
+            SetFinalStatus("Оберіть файл для роботи!", Brushes.Orange);
+            return;
+        }
+
+        PipelineResult result = await _pipeline.RunAsync(job, portName, reporter, ct);
+
+        if (IsAutoFlashEnabled)
+        {
+            SetFinalStatus("ГОТОВО! ВІД'ЄДНАЙТЕ ПРИСТРІЙ", result.HasWarnings ? Brushes.Gold : Brushes.LimeGreen);
+            _deviceAwaitingDisconnect = result.LastPortName ?? AwaitingDfuDevice;
+        }
+        else
+        {
+            SetFinalStatus(result.Summary, result.HasWarnings ? Brushes.Gold : Brushes.LimeGreen);
+            _deviceAwaitingDisconnect = null;
+        }
+
+        AddLog("[PIPELINE] " + result.Summary, result.HasWarnings ? LogLevel.Warning : LogLevel.Success);
+        _sounds?.Notify(SoundEvent.DroneCompleted);
+    }, "ЗБІЙ", onFailure: OnPipelineFailed);
+
+    /// <summary>
+    /// A drone that failed must not be retried in a loop by auto mode (with an error sound every
+    /// cycle): wait until it is unplugged, exactly like after a success.
+    /// </summary>
+    private void OnPipelineFailed()
+    {
+        _sounds?.Notify(SoundEvent.DroneFailed);
+
+        if (IsAutoFlashEnabled)
+        {
+            _deviceAwaitingDisconnect = AwaitingDfuDevice;
+            AddLog("[AUTO] Від'єднайте цей дрон — наступний буде оброблено після підключення.", LogLevel.Warning);
+        }
+    }
+
     private async Task ExecuteManualFlashAsync()
     {
         if (IsBusy) return;
-
-        if (IsAutoFlashEnabled) _scanTimer.Stop();
+        bool resumeTimer = IsAutoFlashEnabled;
+        _scanTimer.Stop();
 
         try
         {
-            var ports = await Task.Run(() => _fcWatcherService.GetFlightControllerPorts().ToArray());
+            string[] ports = await _fcWatcher.GetFlightControllerPortsAsync();
             if (ports.Length > 0)
             {
                 await ExecutePipelineAsync(ports[0]);
                 return;
             }
 
-            if (!string.IsNullOrWhiteSpace(FirmwarePath) && await _dfuWatcherService.IsDeviceInDfuModeAsync())
+            if (CurrentJob.HasFirmware && await _dfuWatcher.IsDeviceInDfuModeAsync())
             {
                 await ExecutePipelineAsync(portName: null);
                 return;
@@ -366,128 +334,233 @@ public class MainViewModel : BaseViewModel
         }
         finally
         {
-            if (IsAutoFlashEnabled) _scanTimer.Start();
+            if (resumeTimer && IsAutoFlashEnabled) _scanTimer.Start();
         }
     }
 
-    private async Task ExecuteTestDfuAsync()
+    private Task ExecuteTestDfuAsync() => RunExclusiveAsync(async (reporter, ct) =>
     {
-        if (IsBusy) return;
-        IsBusy = true;
-        LogEntries.Clear();
+        UpdateStatus("Пошук COM-порту...", Brushes.Orange);
+        string? port = (await _fcWatcher.GetFlightControllerPortsAsync(ct)).FirstOrDefault();
+        if (port is null)
+        {
+            SetFinalStatus("✖ COM-порт не знайдено", Brushes.IndianRed);
+            return;
+        }
+
+        bool ready = await _dfuService.EnterBootloaderAndWaitAsync(port, reporter, ct);
+        SetFinalStatus(ready ? "✔ Тест успішний" : "✖ Тест не пройдено", ready ? Brushes.LimeGreen : Brushes.IndianRed);
+    }, "Збій тесту");
+
+    private Task ExecuteElrsDiagnosticsAsync() => RunExclusiveAsync(async (reporter, ct) =>
+    {
+        string? port = (await _fcWatcher.GetFlightControllerPortsAsync(ct)).FirstOrDefault();
+        if (port is null)
+        {
+            SetFinalStatus("ELRS: COM-порт польотного контролера не знайдено.", Brushes.IndianRed);
+            AddLog("[ELRS] Під'єднайте FC через USB та закрийте Betaflight Configurator.", LogLevel.Error);
+            return;
+        }
+
+        ElrsFlashResult result = await _elrsService.RunAsync(port, ElrsPath, new ElrsFlashOptions { WriteFirmware = false }, reporter, ct);
+        SetFinalStatus(result.Message, result.Success ? Brushes.LimeGreen : Brushes.IndianRed);
+    }, "Помилка діагностики ELRS");
+
+    /// <summary>
+    /// "diff all" from the connected FC into a file the user picks. Independent of the job
+    /// files and of auto mode: it never touches DumpPath, and in auto mode the board is
+    /// marked as handled so it is not flashed right after the backup.
+    /// </summary>
+    private Task ExecuteReadDiffAsync() => RunExclusiveAsync(async (reporter, ct) =>
+    {
+        var log = reporter.WithPrefix("DIFF");
+
+        UpdateStatus("Пошук польотного контролера...", Brushes.Orange);
+        string? port = (await _fcWatcher.GetFlightControllerPortsAsync(ct)).FirstOrDefault();
+        if (port is null)
+        {
+            SetFinalStatus("✖ Польотний контролер не знайдено (USB, не DFU).", Brushes.IndianRed);
+            log.Error("Під'єднайте FC через USB та закрийте Betaflight Configurator.");
+            return;
+        }
+
+        if (IsAutoFlashEnabled)
+            _deviceAwaitingDisconnect = port;
+
+        ConfigBackup backup = await _configBackup!.ReadDiffAsync(port, log, ct);
+        FirmwareIdentity id = backup.Identity;
+        log.Success($"Налаштування прочитано: {backup.LineCount} рядків" +
+                    (id.Version is null ? "." : $" ({id.Firmware} {id.Version} / {id.BoardName ?? id.Mcu})."));
+
+        if (IsAutoFlashEnabled)
+        {
+            // "exit" reboots the FC; its USB port briefly disappears. Stay busy until it is back,
+            // otherwise auto mode would see a "new" drone and start flashing it.
+            UpdateStatus("Очікування перезавантаження FC...", Brushes.Orange);
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+        }
+
+        var dialog = new SaveFileDialog
+        {
+            Title = "Зберегти налаштування борту (diff all)",
+            FileName = backup.SuggestedFileName(DateTime.Now),
+            Filter = "Конфігурація Betaflight (*.txt)|*.txt|All files (*.*)|*.*",
+            DefaultExt = ".txt"
+        };
+
+        if (dialog.ShowDialog() != true)
+        {
+            SetFinalStatus("Збереження diff скасовано.", Brushes.Orange);
+            log.Warn("Файл не збережено.");
+            return;
+        }
+
+        File.WriteAllText(dialog.FileName, backup.Text, new System.Text.UTF8Encoding(false));
+        log.Success($"Збережено: {dialog.FileName}");
+        SetFinalStatus("✔ Налаштування борту збережено", Brushes.LimeGreen);
+    }, "Помилка читання diff");
+
+    private async void ScanTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_isScanning || IsBusy || !IsAutoFlashEnabled) return;
+        _isScanning = true;
 
         try
         {
-            UpdateStatus("Пошук COM-порту...", Brushes.Orange);
-            var ports = await Task.Run(() => _fcWatcherService.GetFlightControllerPorts().ToArray());
+            FlashJob job = CurrentJob;
 
-            if (ports.Length == 0)
+            if (!string.IsNullOrEmpty(_deviceAwaitingDisconnect))
             {
-                UpdateStatus("✖ COM-порт не знайдено", Brushes.IndianRed);
+                if (await Task.Run(_fcWatcher.IsAnyKnownUsbDevicePresent))
+                    return;
+
+                _deviceAwaitingDisconnect = null;
+                AddLog("[AUTO] Попередній борт фізично від'єднано.", LogLevel.Gray);
+                ValidateAndSetStatus();
                 return;
             }
 
-            string targetPort = ports[0];
-            var statusProgress = new Progress<string>(msg => UpdateStatus(msg, Brushes.Orange));
-            var logProgress = new Progress<LogEntry>(AddLogEntry);
+            if (job.IsEmpty)
+            {
+                ResetPendingDetection();
+                return;
+            }
 
-            bool isReady = await _dfuService.EnterBootloaderAndWaitAsync(targetPort, statusProgress, logProgress);
-            UpdateStatus(isReady ? "✔ Тест успішний" : "✖ Тест не пройдено", isReady ? Brushes.LimeGreen : Brushes.IndianRed);
+            if (job.HasFirmware && await _dfuWatcher.IsDeviceInDfuModeAsync())
+            {
+                if (!IsStableDetection(DfuDetectionKey)) return;
+
+                ResetPendingDetection();
+                await ExecutePipelineAsync(null,
+                    new LogEntry("[AUTO] Виявлено борт у режимі DFU (STM32 DFU, VID 0483 / PID DF11)!", LogLevel.Success));
+                return;
+            }
+
+            FlightControllerPort[] ports = await _fcWatcher.GetFlightControllerPortDetailsAsync();
+            if (ports.Length == 0)
+            {
+                ResetPendingDetection();
+                return;
+            }
+
+            FlightControllerPort fc = ports[0];
+            if (!IsStableDetection(fc.Port)) return;
+
+            ResetPendingDetection();
+            await ExecutePipelineAsync(fc.Port,
+                new LogEntry($"[AUTO] Виявлено польотник на {fc.Port}: {fc.Caption}", LogLevel.Success),
+                new LogEntry($"[AUTO] PnP ID: {fc.PnpId}", LogLevel.Debug));
         }
         catch (Exception ex)
         {
-            UpdateStatus($"Збій тесту: {ex.Message}", Brushes.IndianRed);
+            AddLog($"[AUTO] Помилка сканування: {ex.Message}", LogLevel.Gray);
         }
         finally
         {
-            IsBusy = false;
+            _isScanning = false;
         }
     }
+
+    /// <summary>True once <paramref name="key"/> has been seen on <see cref="StableScansRequired"/> scans in a row.</summary>
+    internal bool IsStableDetection(string key)
+    {
+        if (_pendingDetection == key)
+            _pendingDetectionCount++;
+        else
+        {
+            _pendingDetection = key;
+            _pendingDetectionCount = 1;
+        }
+
+        return _pendingDetectionCount >= StableScansRequired;
+    }
+
+    private void ResetPendingDetection()
+    {
+        _pendingDetection = null;
+        _pendingDetectionCount = 0;
+    }
+
+    #endregion
 
     #region Helpers
-    private async Task<string?> WaitForNewPortAsync(int timeoutSeconds, CancellationToken ct = default)
+
+    private void ValidateAndSetStatus()
     {
-        await Task.Delay(500, ct);
-        var sw = Stopwatch.StartNew();
-        var timeoutMs = timeoutSeconds * 1000;
+        bool anyText = !string.IsNullOrWhiteSpace(FirmwarePath) || !string.IsNullOrWhiteSpace(DumpPath) || !string.IsNullOrWhiteSpace(ElrsPath);
 
-        while (sw.ElapsedMilliseconds < timeoutMs)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            try
-            {
-                var ports = await Task.Run(() => _fcWatcherService.GetFlightControllerPorts().ToArray(), ct);
-                if (ports.Length > 0) return ports.Last();
-            }
-            catch { }
-
-            await Task.Delay(350, ct);
-        }
-
-        return null;
+        if (!CurrentJob.IsEmpty)
+            UpdateStatus("Автозапуск: очікування дрона...", Brushes.DodgerBlue);
+        else if (anyText)
+            UpdateStatus("Помилка: файл не знайдено!", Brushes.IndianRed);
+        else
+            UpdateStatus("Оберіть файли для прошивки/конфігурації!", Brushes.Orange);
     }
 
-    private void CopyEntireLog() => Clipboard.SetText(string.Join(Environment.NewLine, LogEntries.Select(e => e.Text)));
-    private void SelectFile(Action<string> setPath, string filter)
+    private void CopyEntireLog()
     {
-        var dlg = new OpenFileDialog { Filter = filter };
-        if (dlg.ShowDialog() == true) setPath(dlg.FileName);
+        IEnumerable<LogEntry> entries = _allLogEntries.Count > 0 ? _allLogEntries : LogEntries;
+        try { Clipboard.SetText(string.Join(Environment.NewLine, entries.Select(e => e.Text))); }
+        catch { /* clipboard busy */ }
     }
-    private void AddLog(string message, Brush brush) => AddLogEntry(new LogEntry(message, brush));
+
+    private static void SelectFile(Action<string> setPath, string filter)
+    {
+        var dialog = new OpenFileDialog { Filter = filter };
+        if (dialog.ShowDialog() == true) setPath(dialog.FileName);
+    }
+
+    private void AddLog(string message, LogLevel level) => AddLogEntry(new LogEntry(message, level));
+
     private void AddLogEntry(LogEntry entry)
     {
+        _allLogEntries.Add(entry);
+        if (_allLogEntries.Count > MaxLogEntries * 4) _allLogEntries.RemoveAt(0);
+
+        if (!IsVisible(entry)) return;
         LogEntries.Add(entry);
-        if (LogEntries.Count > 1500) LogEntries.RemoveAt(0);
+        if (LogEntries.Count > MaxLogEntries) LogEntries.RemoveAt(0);
     }
+
+    private bool IsVisible(LogEntry entry) => ShowDebugLog || entry.Level != LogLevel.Debug;
+
+    private void ClearLog()
+    {
+        _allLogEntries.Clear();
+        LogEntries.Clear();
+    }
+
+    private void SetFinalStatus(string message, Brush brush)
+    {
+        _finalStatusSet = true;
+        UpdateStatus(message, brush);
+    }
+
     private void UpdateStatus(string message, Brush brush)
     {
         StatusText = message;
         StatusBrush = brush;
     }
 
-    private bool IsDronePhysicallyConnected()
-    {
-        try
-        {
-            using var context = new UsbContext();
-            using var deviceList = context.List();
-
-            return deviceList.Any(d =>
-                d.VendorId == 0x0483 || // STM32
-                d.VendorId == 0x2E3C || // Artery AT32
-                d.VendorId == 0x1A86 || // CH340
-                d.VendorId == 0x10C4 || // CP2102
-                d.VendorId == 0x0403    // FTDI
-            );
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private void ValidateAndSetStatus()
-    {
-        bool hasFirmwareText = !string.IsNullOrWhiteSpace(FirmwarePath);
-        bool hasDumpText = !string.IsNullOrWhiteSpace(DumpPath);
-
-        bool firmwareExists = hasFirmwareText && File.Exists(FirmwarePath);
-        bool dumpExists = hasDumpText && File.Exists(DumpPath);
-
-        if (firmwareExists || dumpExists)
-        {
-            UpdateStatus("Автозапуск: очікування дрона...", Brushes.DodgerBlue);
-            return;
-        }
-
-        if (hasFirmwareText || hasDumpText)
-        {
-            UpdateStatus("Помилка: файл не знайдено!", Brushes.IndianRed);
-            return;
-        }
-
-        UpdateStatus("Оберіть прошивку або конфігурацію!", Brushes.Orange);
-    }
     #endregion
 }
